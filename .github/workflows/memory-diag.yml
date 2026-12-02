@@ -1,0 +1,50 @@
+name: Windows memory diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Equinox branch or commit to compile
+        required: true
+        default: series-x-memory-diag
+        type: string
+      gpu_diagnostics:
+        description: Enable GPU timestamp profiling and shader bypass
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Equinox and the diagnostic DLL
+        shell: pwsh
+        env:
+          ENABLE_GPU_DIAGNOSTICS: ${{ inputs.gpu_diagnostics }}
+        run: |
+          $featureArgs = @()
+          if ($env:ENABLE_GPU_DIAGNOSTICS -eq 'true') { $featureArgs = @('--features', 'diagnostics') }
+          cargo build --release --locked -p victory @featureArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/victory.exe package/
+          rustc --edition=2024 --crate-name memory_diag --crate-type cdylib -C opt-level=2 -o package/memory_diag.dll tools/memory_diag.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VIctory-NVIDIA-Equinox-Memory-Diag-x64
+          path: |
+            package/victory.exe
+            package/memory_diag.dll
+          if-no-files-found: error
