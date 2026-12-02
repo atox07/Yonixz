@@ -213,6 +213,8 @@ pub fn run(
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
+    #[cfg(windows)]
+    let title_tls_index = victory_loader::image_tls_index();
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -357,6 +359,11 @@ pub fn run(
     if execute && exe_name.to_ascii_lowercase().starts_with("game_scarlett_master") {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and has yet to execute its code.
+        if std::env::var_os("VICTORY_CHEATS").is_none_or(|value| value != "0")
+            && let Err(error) = unsafe { victory_hle::title_cheats::start(image.base(), size, title_tls_index) }
+        {
+            eprintln!("Yonixz: mod menu unavailable: {error}");
+        }
         if let Err(error) = unsafe { victory_loader::frame_rate::install_simulation_step(image.base(), size) } {
             eprintln!("VIctory: live simulation step unavailable: {error}");
         }

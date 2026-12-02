@@ -28,11 +28,12 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use crate::mod_menu::{self, Cheat, Outcome};
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -374,7 +375,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 8] = [VK_F1, VK_F7, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -488,6 +489,78 @@ impl Buffers {
 }
 
 /// The menu of a presenter.
+#[derive(Default)]
+struct ModMenu {
+    row: usize,
+    hour: u8,
+    vehicle: u8,
+    revision: u32,
+}
+
+impl ModMenu {
+    fn press(&mut self, key: u16) {
+        let n = Cheat::ALL.len();
+        match key {
+            VK_UP => self.row = (self.row + n - 1) % n,
+            VK_DOWN => self.row = (self.row + 1) % n,
+            VK_LEFT | VK_RIGHT => {
+                let step = if key == VK_LEFT { -1 } else { 1 };
+                match Cheat::ALL[self.row] {
+                    Cheat::SetHour(_) => self.hour = (i16::from(self.hour) + step).rem_euclid(24) as u8,
+                    Cheat::SpawnVehicle(_) => {
+                        self.vehicle = (i16::from(self.vehicle) + step)
+                            .rem_euclid(mod_menu::CHEAT_VEHICLES.len() as i16) as u8;
+                    }
+                    _ => {}
+                }
+            }
+            VK_RETURN => {
+                let action = match Cheat::ALL[self.row] {
+                    Cheat::SetHour(_) => Cheat::SetHour(self.hour),
+                    Cheat::SpawnVehicle(_) => Cheat::SpawnVehicle(self.vehicle),
+                    Cheat::GodMode(_) => Cheat::GodMode(!mod_menu::god_mode()),
+                    action => action,
+                };
+                mod_menu::request(action);
+            }
+            _ => {}
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            "YONIXZ MOD MENU                       F7 OR ESC CLOSES".to_owned(),
+            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER APPLY".to_owned(),
+            String::new(),
+        ];
+        for (row, &action) in Cheat::ALL.iter().enumerate() {
+            let cursor = if row == self.row { '>' } else { ' ' };
+            let text = match action {
+                Cheat::SetHour(_) => format!("TIME OF DAY  < {:02}:00 >", self.hour),
+                Cheat::SpawnVehicle(_) => format!("SPAWN VEHICLE  < {} >", mod_menu::CHEAT_VEHICLES[self.vehicle as usize].0),
+                Cheat::GodMode(_) => format!("AUTO HEAL  {}", if mod_menu::god_mode() { "ON" } else { "OFF" }),
+                action => action.label().to_ascii_uppercase(),
+            };
+            lines.push(format!("{cursor} {text}"));
+        }
+        lines.resize(3 + ROWS, String::new());
+        if let Some((action, outcome, text)) = mod_menu::result() {
+            let status = match outcome {
+                Outcome::Applied => "DONE",
+                Outcome::Waiting => "WAITING",
+                Outcome::Refused => "UNAVAILABLE",
+            };
+            lines.push(format!("{status}: {}", action.label().to_ascii_uppercase()));
+            let text = text.to_ascii_uppercase();
+            for line in text.as_bytes().chunks(COLUMNS as usize).take(4) {
+                lines.push(String::from_utf8_lossy(line).chars().filter(|c| c.is_ascii()).collect());
+            }
+        }
+        lines.resize(LINES as usize, String::new());
+        lines
+    }
+}
+
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
@@ -508,6 +581,7 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    mods: Option<ModMenu>,
 }
 
 impl Menu {
@@ -525,7 +599,7 @@ impl Menu {
             }
             value
         }).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None }
     }
 
     fn open() -> bool {
@@ -562,6 +636,9 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        if let Some(menu) = &self.mods {
+            return menu.lines();
+        }
         if self.picking {
             return self.pick_lines();
         }
@@ -951,6 +1028,11 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        if let Some(menu) = &mut self.mods {
+            let revision = mod_menu::revision();
+            self.changed |= menu.revision != revision;
+            menu.revision = revision;
+        }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             self.hear_binding();
@@ -958,6 +1040,30 @@ impl Menu {
         }
         for vk in pressed {
             let open = Self::open();
+            if vk == VK_F7 && mod_menu::cheats_enabled() {
+                let show = self.mods.is_none();
+                self.mods = show.then(|| ModMenu { hour: 12, ..Default::default() });
+                crate::SETTINGS_MENU_OPEN.store(show, Ordering::Relaxed);
+                self.picking = false;
+                self.binds = None;
+                self.changed = true;
+                continue;
+            }
+            if let Some(menu) = &mut self.mods {
+                match vk {
+                    VK_ESCAPE | VK_F1 => {
+                        self.mods = None;
+                        crate::SETTINGS_MENU_OPEN.store(vk == VK_F1, Ordering::Relaxed);
+                        if vk == VK_F1 {
+                            self.read_imports();
+                        }
+                    }
+                    _ => menu.press(vk),
+                }
+                self.changed = true;
+                continue;
+            }
+
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.waiting.take().is_none() {
@@ -1235,7 +1341,7 @@ mod binds {
         pub(super) fn heard(&mut self) -> Option<u8> {
             let was = self.waiting.as_mut()?;
             let now = held();
-            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
+            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70 | 0x76)).map(|vk| vk as u8);
             *was = now;
             if key.is_some() {
                 self.waiting = None;
@@ -1335,7 +1441,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1352,7 +1458,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1367,7 +1473,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1439,7 +1545,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1490,7 +1596,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), mods: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1512,7 +1618,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1526,7 +1632,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, mods: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

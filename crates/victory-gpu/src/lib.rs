@@ -62,6 +62,8 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+pub mod mod_menu;
+#[cfg(windows)]
 mod picked;
 #[cfg(windows)]
 mod pool;
