@@ -39,6 +39,11 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+fn bounded_srv_indices() -> bool {
+    std::env::var_os("VICTORY_GPU_DRIVEN_INDIRECT").is_none_or(|v| v != "0")
+        && std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none()
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -57,6 +62,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.push(u8::from(bounded_srv_indices()));
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -131,7 +137,13 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        if bounded_srv_indices() {
+            victory_shader::emit::translate_bounded_srvs(c)
+        } else {
+            victory_shader::emit::translate(c)
+        }.map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),

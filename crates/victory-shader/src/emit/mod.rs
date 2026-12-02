@@ -438,7 +438,15 @@ pub struct HostShader {
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
 }
 
+/// Host user-data word holding a list-owned bounded raw SRV descriptor index.
+pub const USER_BOUND_SRV: u32 = 0x107;
+
 impl HostShader {
+    /// These shaders use only host-selected indices for resource heap access.
+    pub fn uses_bounded_srv_indices(&self) -> bool {
+        self.user_data.iter().any(|u| u.root == RootType::Other(USER_BOUND_SRV))
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -481,6 +489,31 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// Migrate raw root SRVs only if the shader did not already address the resource
+/// heap and the replacement fits the same root signature budget.
+pub fn translate_bounded_srvs(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let original = translate(container)?;
+    if !original.root_srvs.iter().any(|&slot| slot < SLOT_TABLE_STRIDES) {
+        return Ok(original);
+    }
+    let features = Container::parse(&original.dxil).ok()
+        .and_then(|c| c.part(FourCC::SFI0).and_then(|p| p.data.try_into().ok()).map(u64::from_le_bytes));
+    if !features.is_some_and(|bits| bits & 0x0200_0000 == 0) {
+        return Ok(original);
+    }
+    let before = lower::BOUND_SRV_INDICES.replace(true);
+    let candidate = translate(container);
+    lower::BOUND_SRV_INDICES.set(before);
+    if let Ok(shader) = candidate
+        && shader.uses_bounded_srv_indices()
+        && shader.user_data_dwords() + shader.root_srvs.len() as u32
+            <= original.user_data_dwords() + original.root_srvs.len() as u32
+    {
+        return Ok(shader);
+    }
+    Ok(original)
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {

@@ -245,7 +245,13 @@ pub(crate) enum Fallback {
     Rectangles,
     ShaderWrites,
     Ambient,
-    DescriptorTable,
+    /// A guest root UAV that the host represents as a bounded table.
+    TableUav,
+    /// A guest root SRV of a mesh pipeline, bounded as a table (the
+    /// unbounded vertex fetch of upstream PR #493).
+    TableSrvMesh,
+    /// A guest root SRV of any other pipeline, bounded as a table.
+    TableSrvOther,
     TablePreparation,
     HeapIndexing,
     InternalView,
@@ -255,7 +261,7 @@ pub(crate) enum Fallback {
     BatchPacking,
 }
 
-static FALLBACKS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static FALLBACKS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 // Host calls are counted at the actual emission sites, including held runs.
 static EMITTED: AtomicU64 = AtomicU64::new(0);
@@ -287,6 +293,9 @@ pub(crate) fn submission_line(frames: u32, submit_cpu_ms: f64, frametime_ms: f64
         return;
     }
     let fallback = |reason: Fallback| FALLBACKS[reason as usize].swap(0, Ordering::Relaxed);
+    let table_uav = fallback(Fallback::TableUav);
+    let table_srv_mesh = fallback(Fallback::TableSrvMesh);
+    let table_srv_other = fallback(Fallback::TableSrvOther);
     tracing::info!(
         enabled = extended_on(), frames, accepted, host_calls, extended_calls, extended_records,
         fallback_reason_batch_disabled = fallback(Fallback::BatchDisabled),
@@ -298,7 +307,12 @@ pub(crate) fn submission_line(frames: u32, submit_cpu_ms: f64, frametime_ms: f64
         fallback_reason_rectangles = fallback(Fallback::Rectangles),
         fallback_reason_shader_writes = fallback(Fallback::ShaderWrites),
         fallback_reason_ambient = fallback(Fallback::Ambient),
-        fallback_reason_descriptor_table = fallback(Fallback::DescriptorTable),
+        // The sum is the previous log's single counter; the three after it
+        // say which views keep the executions on the previous path.
+        fallback_reason_descriptor_table = table_uav + table_srv_mesh + table_srv_other,
+        fallback_reason_table_uav = table_uav,
+        fallback_reason_table_srv_mesh = table_srv_mesh,
+        fallback_reason_table_srv_other = table_srv_other,
         fallback_reason_table_preparation = fallback(Fallback::TablePreparation),
         fallback_reason_heap_indexing = fallback(Fallback::HeapIndexing),
         fallback_reason_internal_view = fallback(Fallback::InternalView),

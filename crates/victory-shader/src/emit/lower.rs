@@ -1476,6 +1476,7 @@ pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
 thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
+    pub(super) static BOUND_SRV_INDICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -8056,7 +8057,12 @@ impl<'a> Lower<'a> {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
+                        if BOUND_SRV_INDICES.get() {
+                            let index = self.host_word(RootType::Other(super::USER_BOUND_SRV), rp.slot, 0);
+                            Ok(self.s.heap_handle_at(self.cur, index, false, false, props, true))
+                        } else {
+                            Ok(self.s.root_srv_handle(rp.slot))
+                        }
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed

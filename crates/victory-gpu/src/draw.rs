@@ -503,7 +503,14 @@ impl IndirectRootLayout {
             let has_guest_view = stage.root_srvs.iter().any(|&(slot, _)| !internal_root_view(slot))
                 || stage.root_uavs.iter().any(|&(slot, _)| !internal_root_view(slot));
             if tabled && has_guest_view {
-                return Err(Fallback::DescriptorTable);
+                let guest_uav = stage.root_uavs.iter().any(|&(slot, _)| !internal_root_view(slot));
+                return Err(if guest_uav {
+                    Fallback::TableUav
+                } else if p.mesh {
+                    Fallback::TableSrvMesh
+                } else {
+                    Fallback::TableSrvOther
+                });
             }
             if !t.tables.groups.is_empty() {
                 return Err(Fallback::TablePreparation);
@@ -511,13 +518,14 @@ impl IndirectRootLayout {
             let container = victory_shader::Container::parse(&t.host.dxil).map_err(|_| Fallback::Layout)?;
             let features = container.part(victory_shader::FourCC::SFI0).ok_or(Fallback::Layout)?;
             let features = u64::from_le_bytes(features.data.try_into().map_err(|_| Fallback::Layout)?);
-            if features & RESOURCE_HEAP_INDEXING != 0 {
+            if features & RESOURCE_HEAP_INDEXING != 0 && !t.host.uses_bounded_srv_indices() {
                 return Err(Fallback::HeapIndexing);
             }
             if let Some((param, dwords)) = stage.user_data {
                 for u in &t.host.user_data {
                     if let RootType::Other(k) = u.root
                         && ![
+                            victory_shader::emit::USER_BOUND_SRV,
                             victory_shader::emit::USER_VIEW_BIAS,
                             victory_shader::emit::USER_ROOT_ADDRESS,
                             victory_shader::emit::USER_ROOT_ADDRESS + 1,
@@ -596,9 +604,15 @@ impl IndirectRootLayout {
         })
     }
 
-    fn pack(&self, state: &State, list: &HostList, compute: bool, output: &mut [u32; 64]) -> bool {
+    fn pack(&self, state: &mut State, list: &HostList, compute: bool, output: &mut [u32; 64]) -> bool {
         for &(word, slot, root, dword) in &self.constants {
             output[word] = match root {
+                RootType::Other(victory_shader::emit::USER_BOUND_SRV) => {
+                    let Some(index) = state.bound_srv_index(list, compute, slot) else {
+                        return false;
+                    };
+                    index
+                }
                 RootType::Other(k) => state.host_word(compute, k, slot, dword, None),
                 _ => state.user_value(compute, slot, root, dword),
             };
@@ -2096,7 +2110,8 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty()
+                || s.translated().host.uses_bounded_srv_indices())
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -2221,6 +2236,13 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(victory_shader::emit::USER_BOUND_SRV) {
+                        let Some(index) = self.bound_srv_index(list, compute, u.slot) else {
+                            return false;
+                        };
+                        values[u.index as usize] = index;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -2482,13 +2504,41 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        let Some((_, handle)) = self.bounded_srv_slot(list, address, biased) else {
+            return false;
+        };
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
+        true
+    }
+
+    fn bound_srv_index(&mut self, list: &HostList, compute: bool, slot: u8) -> Option<u32> {
+        let address = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::View(address)) => Some(address),
+            _ => None,
+        };
+        self.bounded_srv_slot(list, address, false).map(|(index, _)| index)
+    }
+
+    fn bounded_srv_slot(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        biased: bool,
+    ) -> Option<(u32, D3D12_GPU_DESCRIPTOR_HANDLE)> {
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
-            return false;
+            return None;
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
@@ -2504,7 +2554,7 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
-                    return false;
+                    return None;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
@@ -2542,16 +2592,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
         }
-        let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
-        true
+        Some((index, host.gpu_handle(index)))
     }
 
     /// For a shader that picks buffers from the view heap by an index it
