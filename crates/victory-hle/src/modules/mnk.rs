@@ -135,13 +135,16 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 impl Bindings {
-    fn controls(&self, driving: bool, held: impl Fn(u8) -> bool) -> (u32, [f32; 6]) {
-        let pressed = |keys: &[u8]| keys.iter().copied().any(&held);
+    fn controls(&self, driving: bool, rdr_focus: bool, held: impl Fn(u8) -> bool) -> (u32, [f32; 6]) {
+        let focused = rdr_focus && !driving && held(2);
+        // Keep the focus shortcuts from also sending their regular gamepad inputs.
+        let regular = |vk| held(vk) && !(focused && matches!(vk, b'R' | b'F' | b'E'));
+        let pressed = |keys: &[u8]| keys.iter().copied().any(regular);
         let mut axes = self.axes.each_ref().map(|keys| u8::from(pressed(keys)) as f32);
         let mut buttons = self
             .buttons
             .iter()
-            .filter(|(vk, _)| held(*vk))
+            .filter(|(vk, _)| regular(*vk))
             .fold(0, |v, (_, bit)| v | bit);
         if driving {
             for (axis, keys) in axes.iter_mut().zip(&self.drive_axes) {
@@ -158,6 +161,17 @@ impl Bindings {
                         buttons |= button;
                     }
                 }
+            }
+        }
+        if focused {
+            if held(b'R') {
+                buttons |= A;
+            }
+            if held(b'F') {
+                buttons |= X;
+            }
+            if held(b'E') {
+                axes[1] = 1.0;
             }
         }
         (buttons, axes)
@@ -322,7 +336,10 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    let (buttons, axes) = b.controls(m.driving && b.drive_toggle.is_some(), held);
+    static RDR_FOCUS: OnceLock<bool> = OnceLock::new();
+    let rdr_focus =
+        *RDR_FOCUS.get_or_init(|| std::env::var_os("VICTORY_MNK_RDR").is_some_and(|v| v == "1"));
+    let (buttons, axes) = b.controls(m.driving && b.drive_toggle.is_some(), rdr_focus, held);
     Some(PadState {
         buttons,
         left_trigger: axes[0],
@@ -356,6 +373,19 @@ mod tests {
     }
 
     #[test]
+    fn rdr_focus_replaces_only_the_three_shortcuts_while_on_foot() {
+        let b = parse(include_str!("../../../../bindings.ini")).unwrap();
+        for (vk, expected_button) in [(b'R', A), (b'F', X), (b'E', 0)] {
+            let (buttons, axes) = b.controls(false, true, |key| key == 2 || key == vk);
+            assert_eq!(buttons, expected_button);
+            assert_eq!(axes[..2], [1.0, u8::from(vk == b'E') as f32]);
+        }
+        assert_eq!(b.controls(false, true, |key| key == b'F').0, Y);
+        assert_eq!(b.controls(false, false, |key| key == 2 || key == b'F').0, Y);
+        assert_eq!(b.controls(true, true, |key| key == 2 || key == b'F').0, Y);
+    }
+
+    #[test]
     fn shipped_profile_maps_triggers_and_vehicle() {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
         assert_eq!(b.axes[1], [1]);
@@ -363,13 +393,13 @@ mod tests {
         assert!(b.buttons.contains(&(b'F', Y)));
         assert_eq!(b.drive_toggle, Some(0x75));
         let pressed = |key| [b'W', b'A', 32].contains(&key);
-        let (buttons, axes) = b.controls(false, pressed);
+        let (buttons, axes) = b.controls(false, false, pressed);
         assert_eq!(buttons, X);
         assert_eq!(axes, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
-        let (buttons, axes) = b.controls(true, pressed);
+        let (buttons, axes) = b.controls(true, false, pressed);
         assert_eq!(buttons, RIGHT_SHOULDER);
         assert_eq!(axes, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
-        let (_, axes) = b.controls(true, |key| key == b'S');
+        let (_, axes) = b.controls(true, false, |key| key == b'S');
         assert_eq!(axes, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(parse("RT=NotAKey").is_err());
         assert!(parse("DriveToggle=F6,F").is_err());
