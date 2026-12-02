@@ -358,7 +358,7 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and has yet to execute its code.
         if let Err(error) = unsafe { victory_loader::frame_rate::install_simulation_step(image.base(), size) } {
-            tracing::warn!(%error, "live simulation step unavailable");
+            eprintln!("VIctory: live simulation step unavailable: {error}");
         }
     }
     if !execute {
