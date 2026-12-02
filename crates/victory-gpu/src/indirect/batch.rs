@@ -393,35 +393,3 @@ pub(super) fn record(
         l.ResourceBarrier(&[after]);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An indexed draw's record is five words, one more than a draw's, and
-    /// the extended layout rounds prefix plus record up to whole slots: the
-    /// per-kind layout cache (`HostPipeline::indirect_root_layout`) and the
-    /// stride a signature is made with must agree on it.
-    #[test]
-    fn indexed_records_are_one_word_longer_than_draws() {
-        assert_eq!(words(0), Some(4));
-        assert_eq!(words(1), Some(5));
-        assert_eq!(words(2), Some(3));
-        assert_eq!(words(10), Some(3));
-        assert_eq!(words(3), None);
-        for prefix in 1..=64u32 {
-            let stride = |kind| ((prefix + words(kind).unwrap()) * 4).next_multiple_of(SLOT);
-            assert!(stride(1) >= stride(0));
-            assert_eq!(stride(1) % SLOT, 0);
-            // The bytes `place_extended` reserves are the signature's stride.
-            assert_eq!(stride(1), (prefix + 5).div_ceil(8) * SLOT);
-        }
-    }
-
-    /// Jobs carry their kind and word count in one word.
-    #[test]
-    fn a_job_word_names_the_kind_and_its_words() {
-        let j = job(2, 1, 3);
-        assert_eq!((j & 3, (j >> 4) & 15, (j >> 8) & 15, j >> 16), (2, 1, 5, 3));
-    }
-}

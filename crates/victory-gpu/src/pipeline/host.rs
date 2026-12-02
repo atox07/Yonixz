@@ -383,11 +383,9 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    /// The per-record root layout, for draws (0) and indexed draws (1);
-    /// the other kinds have one pipeline each.
-    pub(crate) indirect_root_layout: [std::sync::OnceLock<
+    pub(crate) indirect_root_layout: std::sync::OnceLock<
         Result<crate::draw::IndirectRootLayout, crate::indirect::merge::Fallback>,
-    >; 2],
+    >,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).

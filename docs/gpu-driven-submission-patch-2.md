@@ -22,16 +22,3 @@ Verificare la parità grafica e l'assenza di nuovi errori con build diagnostica 
 La riga `indirect submission A/B sample` conta il primo vincolo che ha mandato ogni esecuzione accettata sul percorso precedente, con switch sperimentale attivo. `fallback_reason_descriptor_table` indica una root view bounded che equivale a una vera tabella host. `fallback_reason_table_preparation` indica invece il lavoro lato host sui descrittori del gioco. `fallback_reason_heap_indexing` individua uno shader che usa già l'heap delle risorse SM 6.6. I contatori `layout`, `signature`, `root_view` e `batch_packing` distinguono rispettivamente metadati o ABI incompatibili, firma rifiutata, binding non risolto e impossibilità di produrre il record. Con il livello di log debug, `indirect layout fallback` riporta il primo rifiuto della pipeline al momento in cui ne viene valutata la compatibilità.
 
 La Patch 2.1 conserva il percorso delle risorse e i controlli grafici della Patch 2. La traccia precedente conferma che il clamp a batch era attivo e che nessuna chiamata estesa è stata emessa. I dati precedenti non identificano la famiglia da migrare, perché il rifiuto di layout era un unico valore.
-
-## Patch 3.0 · Draw indicizzati e diagnosi dei rifiuti da tabella
-
-**Stato: da verificare su Windows.** Questa revisione è stata scritta senza toolchain Rust né GPU: va compilata e provata con la build diagnostica prima di qualsiasi giudizio.
-
-Cambia solo il percorso `VICTORY_GPU_DRIVEN_INDIRECT` (default attivo):
-
-- I draw indicizzati (`kind` 1) non sono più rifiutati in blocco. Il packing dei record, il job di clamp (`kind <= 1`, cinque word) e `place_record` erano già generici sul tipo. La cache del layout per pipeline (`HostPipeline::indirect_root_layout`) diventa una per tipo (draw, indicizzato): una stessa PSO grafica può ricevere entrambi e le firme differiscono (record da 4 e da 5 word). Interruttore granulare: `VICTORY_INDIRECT_INDEXED=0` riporta i soli draw indicizzati sul percorso precedente (motivo `fallback_reason_indexed`). Restano esclusi i draw indicizzati con vertex buffer (`vertex_input`), i count buffer e le preparazioni specifiche, come prima.
-- Il motivo `fallback_reason_descriptor_table` resta come somma, ma ora è scomposto in `fallback_reason_table_uav`, `fallback_reason_table_srv_mesh` e `fallback_reason_table_srv_other`. Serve a decidere dove una root view può passare a un descrittore senza reintrodurre le letture illimitate dei vertex fetch mesh (PR #493, motivo per cui `bounded_root_srvs()` è attivo di default).
-
-Non cambiano traduzione DXIL, cache shader, ordine delle PSO, texture/VRAM, `VICTORY_ROOT_SRV_DIRECT`.
-
-Cosa confrontare: `extended_calls` e `extended_records` con `VICTORY_INDIRECT_INDEXED=1` e `=0`, a parità di finestra e cache calda, e parità grafica con Debug Layer in un run separato.

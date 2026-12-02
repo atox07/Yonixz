@@ -503,14 +503,7 @@ impl IndirectRootLayout {
             let has_guest_view = stage.root_srvs.iter().any(|&(slot, _)| !internal_root_view(slot))
                 || stage.root_uavs.iter().any(|&(slot, _)| !internal_root_view(slot));
             if tabled && has_guest_view {
-                let guest_uav = stage.root_uavs.iter().any(|&(slot, _)| !internal_root_view(slot));
-                return Err(if guest_uav {
-                    Fallback::TableUav
-                } else if p.mesh {
-                    Fallback::TableSrvMesh
-                } else {
-                    Fallback::TableSrvOther
-                });
+                return Err(Fallback::DescriptorTable);
             }
             if !t.tables.groups.is_empty() {
                 return Err(Fallback::TablePreparation);
@@ -5433,15 +5426,12 @@ impl State {
                 Err(Fallback::BatchDisabled)
             } else if alone {
                 Err(Fallback::Standalone)
-            } else if kind == INDEXED && !merge::indexed_on() {
+            } else if kind == INDEXED {
                 Err(Fallback::Indexed)
             } else if kind != DISPATCH && self.is_bake_draw(p) {
                 Err(Fallback::Bake)
             } else {
-                // One layout per kind: a graphics pipeline can be called
-                // with both draws and indexed draws, whose records and
-                // signatures differ (4 and 5 words).
-                p.indirect_root_layout[usize::from(kind == INDEXED)].get_or_init(|| {
+                p.indirect_root_layout.get_or_init(|| {
                     IndirectRootLayout::new(p, kind).inspect_err(|reason| {
                         tracing::debug!(?reason, kind, pipeline = %p.name, "indirect layout fallback");
                     })
