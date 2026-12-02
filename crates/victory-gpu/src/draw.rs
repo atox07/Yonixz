@@ -2189,6 +2189,8 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            #[cfg(feature = "diagnostics")]
+            let _shader = crate::host::ShaderWriteScope::new(&stage.shader);
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);

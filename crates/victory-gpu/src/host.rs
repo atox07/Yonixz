@@ -2679,6 +2679,40 @@ enum Step {
     Placed(place::Placed),
 }
 
+#[cfg(feature = "diagnostics")]
+type ShaderWrite = (usize, usize, std::sync::Arc<crate::pipeline::Shader>);
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static WRITING_SHADER: std::cell::RefCell<Option<std::sync::Arc<crate::pipeline::Shader>>> =
+        const { std::cell::RefCell::new(None) };
+    static BLOCKED_READ: std::cell::Cell<Option<(&'static str, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "diagnostics")]
+fn shader_wait_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_WAIT_TRACE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) struct ShaderWriteScope(Option<std::sync::Arc<crate::pipeline::Shader>>);
+
+#[cfg(feature = "diagnostics")]
+impl ShaderWriteScope {
+    pub(crate) fn new(shader: &std::sync::Arc<crate::pipeline::Shader>) -> Option<Self> {
+        shader_wait_trace().then(|| Self(WRITING_SHADER.replace(Some(shader.clone()))))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for ShaderWriteScope {
+    fn drop(&mut self) {
+        WRITING_SHADER.replace(self.0.take());
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2707,6 +2741,9 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Individual declarations, before coalescing, with the recording shader.
+    #[cfg(feature = "diagnostics")]
+    shader_writes: std::collections::HashMap<(usize, usize, usize), ShaderWrite, std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -3092,6 +3129,8 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    shader_writes: std::sync::Arc<[ShaderWrite]>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3130,6 +3169,8 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    #[cfg(feature = "diagnostics")]
+    landing_shader_writes: Vec<std::sync::Arc<[ShaderWrite]>>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3146,6 +3187,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    #[cfg(feature = "diagnostics")]
+    landing_shader_writes: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3216,14 +3259,84 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+    #[cfg(feature = "diagnostics")]
+    let mut shader_writes = Vec::new();
     let (written, copies) = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        if shader_wait_trace() {
+            shader_writes.extend(line.landing_shader_writes.iter().cloned());
+            shader_writes.extend(line.line.iter().filter_map(|item| match item {
+                Late::Run(flight) if !flight.shader_writes.is_empty() => Some(flight.shader_writes.clone()),
+                _ => None,
+            }));
+        }
         (line.written.clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    #[cfg(feature = "diagnostics")]
+    BLOCKED_READ.set(None);
+    let blocked = blocked_by(&written, runs, true);
+    #[cfg(feature = "diagnostics")]
+    if let Some((kind, read_start, read_size)) = BLOCKED_READ.take() {
+        log_shader_wait(kind, read_start, read_size, &shader_writes);
+    }
+    blocked.or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+}
+
+#[cfg(feature = "diagnostics")]
+fn log_shader_wait(
+    kind: &'static str,
+    read_start: usize,
+    read_size: usize,
+    flights: &[std::sync::Arc<[ShaderWrite]>],
+) {
+    let read_end = read_start.saturating_add(read_size);
+    let mut reported = std::collections::HashSet::new();
+    for (declared_start, declared_size, shader) in flights.iter().flat_map(|writes| writes.iter()) {
+        let declared_end = declared_start.saturating_add(*declared_size);
+        let overlap_start = read_start.max(*declared_start);
+        let overlap_end = read_end.min(declared_end);
+        if overlap_start >= overlap_end
+            || !reported.insert((*declared_start, *declared_size, shader.hash.as_str()))
+        {
+            continue;
+        }
+        tracing::info!(
+            kind,
+            shader_hash = %shader.hash,
+            read_start = %format_args!("{read_start:#x}"),
+            read_size,
+            declared_start = %format_args!("{declared_start:#x}"),
+            declared_size,
+            declared_larger_than_read = *declared_size > read_size,
+            declared_extends_outside_read = *declared_start < read_start || declared_end > read_end,
+            overlap_size = overlap_end - overlap_start,
+            "CPU wait on shader write declaration",
+        );
+    }
+    if reported.is_empty() {
+        tracing::info!(
+            kind,
+            read_start = %format_args!("{read_start:#x}"),
+            read_size,
+            "CPU wait on protected range without a matching shader declaration",
+        );
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn flight_shader_writes<'a>(lists: impl Iterator<Item = &'a HostList>) -> std::sync::Arc<[ShaderWrite]> {
+    if !shader_wait_trace() {
+        return Default::default();
+    }
+    let mut writes = Vec::new();
+    for list in lists {
+        writes.extend(list.deferred().shader_writes.values().cloned());
+    }
+    writes.into()
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -3297,6 +3410,9 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
 
 #[cfg(feature = "diagnostics")]
 fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
+    if shader_wait_trace() {
+        BLOCKED_READ.set(Some((kind, at, len)));
+    }
     let i = written.partition_point(|r| r.1 <= at);
     let (from, to) = written.get(i).copied().unwrap_or((0, 0));
     let mut blamed = BLAMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3961,6 +4077,11 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                #[cfg(feature = "diagnostics")]
+                line.landing_shader_writes.extend(items.iter().filter_map(|item| match item {
+                    Late::Run(flight) if !flight.shader_writes.is_empty() => Some(flight.shader_writes.clone()),
+                    _ => None,
+                }));
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -5476,6 +5597,8 @@ impl Host {
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
+            #[cfg(feature = "diagnostics")]
+            line.landing_shader_writes.clear();
             let Line {
                 line: items,
                 written,
@@ -5712,6 +5835,8 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        #[cfg(feature = "diagnostics")]
+        let shader_writes = flight_shader_writes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5733,6 +5858,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                #[cfg(feature = "diagnostics")]
+                shader_writes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5768,6 +5895,8 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        #[cfg(feature = "diagnostics")]
+        let shader_writes = flight_shader_writes(std::iter::once(list));
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5789,6 +5918,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                #[cfg(feature = "diagnostics")]
+                shader_writes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -7673,6 +7804,13 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        #[cfg(feature = "diagnostics")]
+        WRITING_SHADER.with_borrow(|shader| {
+            if let Some(shader) = shader {
+                let key = (std::sync::Arc::as_ptr(shader) as usize, address, len);
+                deferred.shader_writes.entry(key).or_insert_with(|| (address, len, shader.clone()));
+            }
+        });
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
