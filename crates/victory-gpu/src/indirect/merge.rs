@@ -52,10 +52,10 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
 }
 
-/// One switch for the experimental per-record root argument path.
+/// The experimental per-record root argument path is opt-in.
 pub(crate) fn extended_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DRIVEN_INDIRECT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DRIVEN_INDIRECT").is_some_and(|v| v == "1"))
 }
 
 /// An indirect execution as the joining weighs it.

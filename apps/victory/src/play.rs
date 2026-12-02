@@ -860,10 +860,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
-    // bindings in `bindings.ini` here, written with the defaults the first time; a
+    // bindings in `bindings-pc.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
     if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
-        let file = home.join("bindings.ini");
+        let file = home.join("bindings-pc.ini");
         if !file.is_file() {
             let _ = std::fs::write(&file, MNK_BINDINGS);
         }

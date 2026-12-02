@@ -32,6 +32,9 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
     sensitivity: f32,
+    drive_toggle: Option<u8>,
+    drive_axes: [Option<Vec<u8>>; 2],
+    drive_buttons: [Option<Vec<u8>>; 2],
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -62,6 +65,7 @@ fn key(name: &str) -> Option<u8> {
         "UP" => 38,
         "RIGHT" => 39,
         "DOWN" => 40,
+        "F6" => 0x75,
         _ => return None,
     })
 }
@@ -71,6 +75,9 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        drive_toggle: None,
+        drive_axes: Default::default(),
+        drive_buttons: Default::default(),
     };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -93,6 +100,24 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
+        let drive = match out.to_ascii_uppercase().as_str() {
+            "DRIVETOGGLE" => {
+                let [toggle] = keys.as_slice() else {
+                    return Err(err());
+                };
+                b.drive_toggle = Some(*toggle);
+                continue;
+            }
+            "DRIVELT" => Some(&mut b.drive_axes[0]),
+            "DRIVERT" => Some(&mut b.drive_axes[1]),
+            "DRIVEX" => Some(&mut b.drive_buttons[0]),
+            "DRIVERB" => Some(&mut b.drive_buttons[1]),
+            _ => None,
+        };
+        if let Some(setting) = drive {
+            *setting = Some(keys);
+            continue;
+        }
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
@@ -107,6 +132,36 @@ fn parse(file: &str) -> Result<Bindings, String> {
         }
     }
     Ok(b)
+}
+
+impl Bindings {
+    fn controls(&self, driving: bool, held: impl Fn(u8) -> bool) -> (u32, [f32; 6]) {
+        let pressed = |keys: &[u8]| keys.iter().copied().any(&held);
+        let mut axes = self.axes.each_ref().map(|keys| u8::from(pressed(keys)) as f32);
+        let mut buttons = self
+            .buttons
+            .iter()
+            .filter(|(vk, _)| held(*vk))
+            .fold(0, |v, (_, bit)| v | bit);
+        if driving {
+            for (axis, keys) in axes.iter_mut().zip(&self.drive_axes) {
+                if let Some(keys) = keys {
+                    *axis = u8::from(pressed(keys)) as f32;
+                }
+            }
+            // W/S steer only the trigger axes in a vehicle.
+            axes[4..].fill(0.0);
+            for (button, keys) in [X, RIGHT_SHOULDER].into_iter().zip(&self.drive_buttons) {
+                if let Some(keys) = keys {
+                    buttons &= !button;
+                    if pressed(keys) {
+                        buttons |= button;
+                    }
+                }
+            }
+        }
+        (buttons, axes)
+    }
 }
 
 fn load() -> Option<Bindings> {
@@ -154,6 +209,8 @@ struct Mouse {
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
+    driving: bool,
+    toggle_held: bool,
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
@@ -223,24 +280,33 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
+    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+    let toggle_held = b.drive_toggle.is_some_and(held);
     // F1 open: the mouse is left free and no key reaches the game.
     if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
-        *m = Mouse::default();
+        *m = Mouse { driving: m.driving, toggle_held, ..Default::default() };
         return Some(PadState::default());
     }
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
-        *m = Mouse::default();
+        *m = Mouse { driving: m.driving, toggle_held, ..Default::default() };
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
         *m = Mouse {
             window: hwnd as usize,
+            driving: m.driving,
+            toggle_held,
             ..Default::default()
         };
     }
+    if toggle_held && !m.toggle_held {
+        m.driving = !m.driving;
+        tracing::info!(driving = m.driving, "PC vehicle controls toggled");
+    }
+    m.toggle_held = toggle_held;
     let now = Instant::now();
     let elapsed = m
         .last
@@ -256,17 +322,9 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
-    let axes = b
-        .axes
-        .each_ref()
-        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let (buttons, axes) = b.controls(m.driving && b.drive_toggle.is_some(), held);
     Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
+        buttons,
         left_trigger: axes[0],
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
@@ -303,6 +361,18 @@ mod tests {
         assert_eq!(b.axes[1], [1]);
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
+        assert_eq!(b.drive_toggle, Some(0x75));
+        let pressed = |key| [b'W', b'A', 32].contains(&key);
+        let (buttons, axes) = b.controls(false, pressed);
+        assert_eq!(buttons, X);
+        assert_eq!(axes, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let (buttons, axes) = b.controls(true, pressed);
+        assert_eq!(buttons, RIGHT_SHOULDER);
+        assert_eq!(axes, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        let (_, axes) = b.controls(true, |key| key == b'S');
+        assert_eq!(axes, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(parse("RT=NotAKey").is_err());
+        assert!(parse("DriveToggle=F6,F").is_err());
+        assert!(parse("DriveUnknown=F6").is_err());
     }
 }

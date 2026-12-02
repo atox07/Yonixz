@@ -159,7 +159,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
-    // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
+    // Keys and sensitivity in bindings-pc.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
@@ -1125,7 +1125,7 @@ mod binds {
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 21] = [
+    pub(super) const ROWS: [(&str, &str); 26] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
@@ -1146,6 +1146,11 @@ mod binds {
         ("DpadDown", "D-PAD DOWN"),
         ("DpadLeft", "D-PAD LEFT"),
         ("DpadRight", "D-PAD RIGHT"),
+        ("DriveToggle", "TOGGLE VEHICLE CONTROLS"),
+        ("DriveRT", "VEHICLE ACCELERATE"),
+        ("DriveLT", "VEHICLE BRAKE OR REVERSE"),
+        ("DriveRB", "VEHICLE HANDBRAKE (RB)"),
+        ("DriveX", "VEHICLE X BUTTON"),
         (SENSITIVITY, "MOUSE SENSITIVITY"),
     ];
 

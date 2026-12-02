@@ -1,6 +1,6 @@
 # Patch 2 · Argomenti per record nelle esecuzioni indirette
 
-Il percorso sperimentale è attivo di default. Impostare `VICTORY_GPU_DRIVEN_INDIRECT=0` prima di avviare lo stesso eseguibile per il confronto A/B. Tenere uguali tutti gli altri flag, inclusi `VICTORY_INDIRECT_BATCH` e `VICTORY_INDIRECT_MERGE`. Il percorso richiede il clamp a batch già disponibile (modalità 1 o 2).
+Su questo branch il percorso sperimentale è disattivato di default. Impostare `VICTORY_GPU_DRIVEN_INDIRECT=0` prima di avviare lo stesso eseguibile per il confronto A/B. Tenere uguali tutti gli altri flag, inclusi `VICTORY_INDIRECT_BATCH` e `VICTORY_INDIRECT_MERGE`. Il percorso richiede il clamp a batch già disponibile (modalità 1 o 2).
 
 L'esperimento usa l'ABI shader esistente. La firma dipende dalla root signature host e include i DWORD di user data e i root descriptor CBV/SRV/UAV che il layout può rappresentare. L'eventuale root UAV diretto ammesso deve essere di sola lettura per lo shader. La conversione GPU inserisce il prefisso di binding nel record prima dei parametri draw, dispatch o mesh dispatch. Gli argomenti prodotti dalla GPU rimangono nel percorso GPU. Chiamate adiacenti con la stessa PSO, stato fisso compatibile e record contigui vengono emesse in ordine originale. Gli argomenti condivisi mantengono un unico job di clamp all'interno del batch, con la carica budget delle singole esecuzioni.
 
