@@ -32,9 +32,10 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
     sensitivity: f32,
+    sprint_toggle: Option<u8>,
     drive_toggle: Option<u8>,
     drive_axes: [Option<Vec<u8>>; 2],
-    drive_buttons: [Option<Vec<u8>>; 2],
+    drive_buttons: [Option<Vec<u8>>; 3],
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -75,6 +76,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        sprint_toggle: None,
         drive_toggle: None,
         drive_axes: Default::default(),
         drive_buttons: Default::default(),
@@ -101,17 +103,22 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
         let drive = match out.to_ascii_uppercase().as_str() {
-            "DRIVETOGGLE" => {
+            "DRIVETOGGLE" | "SPRINTTOGGLE" => {
                 let [toggle] = keys.as_slice() else {
                     return Err(err());
                 };
-                b.drive_toggle = Some(*toggle);
+                if out.eq_ignore_ascii_case("SprintToggle") {
+                    b.sprint_toggle = Some(*toggle);
+                } else {
+                    b.drive_toggle = Some(*toggle);
+                }
                 continue;
             }
             "DRIVELT" => Some(&mut b.drive_axes[0]),
             "DRIVERT" => Some(&mut b.drive_axes[1]),
             "DRIVEX" => Some(&mut b.drive_buttons[0]),
             "DRIVERB" => Some(&mut b.drive_buttons[1]),
+            "DRIVEA" => Some(&mut b.drive_buttons[2]),
             _ => None,
         };
         if let Some(setting) = drive {
@@ -138,7 +145,8 @@ impl Bindings {
     fn controls(&self, driving: bool, rdr_focus: bool, held: impl Fn(u8) -> bool) -> (u32, [f32; 6]) {
         let focused = rdr_focus && !driving && held(2);
         // Keep the focus shortcuts from also sending their regular gamepad inputs.
-        let regular = |vk| held(vk) && !(focused && matches!(vk, b'R' | b'F' | b'E'));
+        let regular = |vk| held(vk) && self.sprint_toggle != Some(vk)
+            && !(focused && matches!(vk, b'R' | b'F' | b'E'));
         let pressed = |keys: &[u8]| keys.iter().copied().any(regular);
         let mut axes = self.axes.each_ref().map(|keys| u8::from(pressed(keys)) as f32);
         let mut buttons = self
@@ -152,9 +160,9 @@ impl Bindings {
                     *axis = u8::from(pressed(keys)) as f32;
                 }
             }
-            // W/S steer only the trigger axes in a vehicle.
+            // Car steering uses the horizontal stick axis.
             axes[4..].fill(0.0);
-            for (button, keys) in [X, RIGHT_SHOULDER].into_iter().zip(&self.drive_buttons) {
+            for (button, keys) in [X, RIGHT_SHOULDER, A].into_iter().zip(&self.drive_buttons) {
                 if let Some(keys) = keys {
                     buttons &= !button;
                     if pressed(keys) {
@@ -225,6 +233,8 @@ struct Mouse {
     centered: bool,
     driving: bool,
     toggle_held: bool,
+    sprint_held: bool,
+    sprinting: bool,
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
@@ -258,6 +268,15 @@ fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
 }
 
 impl Mouse {
+    fn update_sprint(&mut self, held: bool, active: bool) {
+        if !active {
+            self.sprinting = false;
+        } else if held && !self.sprint_held {
+            self.sprinting = !self.sprinting;
+        }
+        self.sprint_held = held;
+    }
+
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
         if delta != [0, 0] {
             self.last_motion = Some(now);
@@ -296,16 +315,17 @@ pub(super) fn sample() -> Option<PadState> {
     let mut m = mouse();
     let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
     let toggle_held = b.drive_toggle.is_some_and(held);
+    let sprint_held = b.sprint_toggle.is_some_and(held);
     // F1 open: the mouse is left free and no key reaches the game.
     if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
-        *m = Mouse { driving: m.driving, toggle_held, ..Default::default() };
+        *m = Mouse { driving: m.driving, toggle_held, sprint_held, ..Default::default() };
         return Some(PadState::default());
     }
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
-        *m = Mouse { driving: m.driving, toggle_held, ..Default::default() };
+        *m = Mouse { driving: m.driving, toggle_held, sprint_held, ..Default::default() };
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
@@ -313,6 +333,7 @@ pub(super) fn sample() -> Option<PadState> {
             window: hwnd as usize,
             driving: m.driving,
             toggle_held,
+            sprint_held,
             ..Default::default()
         };
     }
@@ -339,7 +360,12 @@ pub(super) fn sample() -> Option<PadState> {
     static RDR_FOCUS: OnceLock<bool> = OnceLock::new();
     let rdr_focus =
         *RDR_FOCUS.get_or_init(|| std::env::var_os("VICTORY_MNK_RDR").is_some_and(|v| v == "1"));
-    let (buttons, axes) = b.controls(m.driving && b.drive_toggle.is_some(), rdr_focus, held);
+    let driving = m.driving && b.drive_toggle.is_some();
+    m.update_sprint(sprint_held, !driving && b.sprint_toggle.is_some());
+    let (mut buttons, axes) = b.controls(driving, rdr_focus, held);
+    if m.sprinting && axes[2..].iter().any(|&axis| axis > 0.0) {
+        buttons |= LEFT_STICK;
+    }
     Some(PadState {
         buttons,
         left_trigger: axes[0],
@@ -386,20 +412,39 @@ mod tests {
     }
 
     #[test]
+    fn shift_toggles_sprint_once_per_press() {
+        let b = parse(include_str!("../../../../bindings.ini")).unwrap();
+        assert_eq!(b.sprint_toggle, Some(16));
+        assert_eq!(b.controls(false, false, |key| key == 16).0, 0);
+
+        let mut mouse = Mouse::default();
+        for (held, expected) in [(true, true), (true, true), (false, true), (true, false)] {
+            mouse.update_sprint(held, true);
+            assert_eq!(mouse.sprinting, expected);
+        }
+        mouse.update_sprint(false, true);
+        mouse.update_sprint(true, true);
+        mouse.update_sprint(true, false);
+        assert!(!mouse.sprinting);
+    }
+
+    #[test]
     fn shipped_profile_maps_triggers_and_vehicle() {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
-        assert_eq!(b.axes[1], [1]);
-        assert_eq!(b.axes[0], [2]);
+        assert_eq!(b.axes[1], [1, b'C']);
+        assert_eq!(b.axes[0], [2, b'Z']);
         assert!(b.buttons.contains(&(b'F', Y)));
         assert_eq!(b.drive_toggle, Some(0x75));
         let pressed = |key| [b'W', b'A', 32].contains(&key);
         let (buttons, axes) = b.controls(false, false, pressed);
-        assert_eq!(buttons, X);
+        assert_eq!(buttons, A);
         assert_eq!(axes, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
         let (buttons, axes) = b.controls(true, false, pressed);
-        assert_eq!(buttons, RIGHT_SHOULDER);
-        assert_eq!(axes, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
-        let (_, axes) = b.controls(true, false, |key| key == b'S');
+        assert_eq!(buttons, A);
+        assert_eq!(axes, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let (_, axes) = b.controls(true, false, |key| key == b'C');
+        assert_eq!(axes, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let (_, axes) = b.controls(true, false, |key| key == b'Z');
         assert_eq!(axes, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(parse("RT=NotAKey").is_err());
         assert!(parse("DriveToggle=F6,F").is_err());
