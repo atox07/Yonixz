@@ -1,4 +1,4 @@
-# VIctory on NVIDIA
+# Yonixz
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
