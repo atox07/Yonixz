@@ -353,6 +353,14 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    #[cfg(windows)]
+    if execute && exe_name.to_ascii_lowercase().starts_with("game_scarlett_master") {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and has yet to execute its code.
+        if let Err(error) = unsafe { victory_loader::frame_rate::install_simulation_step(image.base(), size) } {
+            tracing::warn!(%error, "live simulation step unavailable");
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

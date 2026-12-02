@@ -219,6 +219,65 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         .collect()
 }
 
+/// Redirects the timer function's maximum-step load to a live, writable
+/// value. Its two clamps both use that load. Other uses of the stock
+/// constant, the original scale and the minimum-step logic stay as before.
+///
+/// # Safety
+/// `base` is the mapped title image of `size` bytes. Its code has not started.
+#[cfg(windows)]
+pub unsafe fn install_simulation_step(base: usize, size: usize) -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicU32;
+    use victory_core::simulation;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const TIMER_FUNCTION: usize = 0x2226040;
+    const TIMER_LENGTH: usize = 0xe6;
+    const TIMER_HASH: &str = "300868d8f615d4bdde3cd6e8ba182e08dc90dc9422a2878c1e4d1225a4dae3fb";
+    const LOAD_DISPLACEMENT: usize = 9;
+    const STOCK_CONSTANT: usize = 0x6159ec0;
+
+    anyhow::ensure!(!simulation::available(), "the simulation step is already installed");
+    anyhow::ensure!(STOCK_CONSTANT + 4 <= size && TIMER_FUNCTION + TIMER_LENGTH <= size, "timer outside the image");
+    let timer = base + TIMER_FUNCTION;
+    // SAFETY: both ranges are in the mapped image (checked above).
+    let code = unsafe { std::slice::from_raw_parts(timer as *const u8, TIMER_LENGTH) };
+    anyhow::ensure!(blake3::hash(code).to_hex().as_str() == TIMER_HASH, "unrecognized timer function");
+    let stock = unsafe { ((base + STOCK_CONSTANT) as *const u32).read() };
+    anyhow::ensure!(stock == simulation::step_seconds(0).unwrap().to_bits(), "unexpected stock timer limit");
+    let initial = std::env::var(simulation::MAX_STEP_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .and_then(simulation::step_seconds)
+        .map_or(stock, f32::to_bits);
+
+    let page = crate::tls::near(base, size)?.cast::<AtomicU32>();
+    let displacement = (timer + LOAD_DISPLACEMENT) as *mut u8;
+    let next = displacement as usize + 4;
+    // The allocator's entire search is within rel32 reach of the image.
+    let relative = (page as isize - next as isize) as i32;
+    let mut protection = 0;
+    // SAFETY: the aligned page is private and writable. The displacement is
+    // inside the verified load, and the title cannot execute it yet.
+    unsafe {
+        page.write(AtomicU32::new(initial));
+        if VirtualProtect(displacement.cast(), 4, PAGE_EXECUTE_READWRITE, &mut protection) == 0 {
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+            anyhow::bail!("could not make the timer instruction writable");
+        }
+        displacement.cast::<i32>().write_unaligned(relative);
+        let mut ignored = 0;
+        VirtualProtect(displacement.cast(), 4, protection, &mut ignored);
+        FlushInstructionCache(GetCurrentProcess(), displacement.cast(), 4);
+        // Keep the new slot mapped through the lifetime of the title.
+        simulation::register_max_step(&*page);
+    }
+    tracing::info!(max_step_ms = f32::from_bits(initial) * 1_000.0, "live simulation step available");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

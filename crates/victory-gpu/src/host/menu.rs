@@ -112,6 +112,14 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
+const SIM_STEP: &str = victory_core::simulation::MAX_STEP_ENV;
+const SIM_STEPS: &[(&str, &str)] = &[
+    ("0", "66.7 MS"), ("70", "70 MS"), ("75", "75 MS"), ("80", "80 MS"),
+    ("85", "85 MS"), ("90", "90 MS"), ("95", "95 MS"), ("100", "100 MS"),
+    ("105", "105 MS"), ("110", "110 MS"), ("115", "115 MS"), ("120", "120 MS"),
+    ("125", "125 MS"),
+];
+
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
@@ -155,6 +163,7 @@ const ITEMS: &[Item] = &[
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: SIM_STEP, label: "MAX SIMULATION STEP", values: SIM_STEPS, live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
@@ -350,6 +359,9 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
+        Some(i) if item.var == SIM_STEP => {
+            format!("{}{} {}", "=".repeat(i), "-".repeat(item.values.len() - 1 - i), item.values[i].1)
+        }
         Some(i) => item.values[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
         None => value.to_ascii_uppercase(),
@@ -506,7 +518,13 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS.iter().map(|i| {
+            let value = get(i.var);
+            if i.var == SIM_STEP && index_of(i, &value).is_none() {
+                return "0".to_owned();
+            }
+            value
+        }).collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -522,7 +540,10 @@ impl Menu {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| {
+            (i.var == SIM_STEP && !victory_core::simulation::available())
+                || i.var == if series_s { X_RES } else { S_RES }
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -666,7 +687,13 @@ impl Menu {
         let item = &ITEMS[i];
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        let next = if item.var == SIM_STEP {
+            (now + step).clamp(0, n - 1)
+        } else if now < 0 {
+            if step > 0 { 0 } else { n - 1 }
+        } else {
+            (now + step).rem_euclid(n)
+        };
         self.values[i] = item.values[next as usize].0.to_owned();
         if live(item) {
             self.apply_live(i);
@@ -715,6 +742,7 @@ impl Menu {
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            SIM_STEP => victory_core::simulation::set_max_step(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             _ => {}
